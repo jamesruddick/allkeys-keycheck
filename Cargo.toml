@@ -1,10 +1,10 @@
 [package]
 name = "allkeys-keycheck"
-version = "0.7.5"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Find which Bitcoin private keys and BIP39 mnemonic phrases have active addresses"
-repository = "https://github.com/jamesbruddick/allkeys-keycheck"
+repository = "https://github.com/jamesruddick/allkeys-keycheck"
 license = "MIT"
 readme = "README.md"
 keywords = ["bitcoin", "bip39", "bip32", "mnemonic", "wallet"]
@@ -22,7 +22,7 @@ codegen-units = 1
 strip = true
 
 [dependencies]
-bip39 = "2.2.2"
+bip39 = { version = "2.2.2", features = ["all-languages"] }
 bitcoin = "0.32.102"
 clap = { version = "4.6.6", features = ["derive", "env", "wrap_help"] }
 toml = { version = "1.1.4", default-features = false, features = ["parse", "serde"] }

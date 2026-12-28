@@ -96,7 +96,7 @@ struct Args {
     /// Text file of secrets to scan, one per line
     ///
     /// Each line is a hex private key or a BIP39 phrase of 12, 15, 18, 21 or 24
-    /// words. Blank lines and `#` comments are skipped.
+    /// words, in any BIP39 language. Blank lines and `#` comments are skipped.
     ///
     /// The file is a queue: each batch's lines leave as that batch finishes, so
     /// an interrupted run resumes where it stopped. `--dry-run` leaves the file
@@ -2716,12 +2716,11 @@ mod tests {
         assert_eq!(found.keys, [key.as_str(), other.as_str()]);
 
         // And through the file's own ordering, which is what decides: keys
-        // first ascending, then phrases by length — the short one ahead of the
-        // 12-word one despite sorting after it alphabetically.
+        // first ascending, then phrases, then lines no wordlist reads.
         let merged = outfile::merge(Vec::new(), found.records);
         assert_eq!(
             outfile::render(&merged.records),
-            format!("{key}\n{other}\nzoo zoo zoo\n{PHRASE}\n")
+            format!("{key}\n{other}\n{PHRASE}\nzoo zoo zoo\n")
         );
     }
 

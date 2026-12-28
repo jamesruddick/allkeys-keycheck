@@ -5,11 +5,14 @@
 //! reproducible from the next. So the file is merged into rather than replaced:
 //! a re-run adds what is new and keeps what was already there.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use crate::keys;
+use bip39::{Language, Mnemonic};
+
+use crate::{hd, keys};
 
 /// One secret in the file, with the comment lines that belong above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,14 +54,15 @@ impl Merged {
 }
 
 /// The identity two spellings of one secret share: `0xAB…` and `ab…` are one
-/// key, and a phrase respaced or recased is one wallet.
+/// key, and a phrase respaced, recased or accented differently is one wallet.
 pub fn identity(line: &str) -> String {
     let trimmed = keys::clean(line);
     if let Some(hex) = keys::normalize(trimmed) {
         return hex;
     }
-    trimmed
-        .split_whitespace()
+    let mut text = Cow::Borrowed(trimmed);
+    Mnemonic::normalize_utf8_cow(&mut text);
+    text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -135,23 +139,42 @@ pub fn render(records: &[Record]) -> String {
     out
 }
 
+/// The wordlists in the order phrases are filed: the Latin-script languages
+/// first, then Japanese, Korean and Chinese.
+const WORDLIST_ORDER: [Language; 10] = [
+    Language::English,
+    Language::Spanish,
+    Language::French,
+    Language::Italian,
+    Language::Portuguese,
+    Language::Czech,
+    Language::Japanese,
+    Language::Korean,
+    Language::SimplifiedChinese,
+    Language::TraditionalChinese,
+];
+
 /// Where a record sorts: keys ascending, then anything that is not a key, then
 /// trailing comments.
 ///
 /// Keys sort on their normalized hex, so `0xAB…` files next to `ab…`; every key
 /// is the same 64 digits wide, so comparing that text is comparing the numbers.
 ///
-/// Phrases group by word count before spelling — 12-word phrases together, then
-/// 15, and so on — rather than interleaving the lengths.
-fn order(record: &Record) -> (u8, usize, String) {
+/// Phrases group by wordlist first, in `WORDLIST_ORDER`, then by word count —
+/// 12-word phrases together, then 15, and so on — before spelling. A line that
+/// is no valid phrase in any list sorts after them all.
+fn order(record: &Record) -> (u8, usize, usize, String) {
     if record.is_dangling() {
-        return (2, 0, String::new());
+        return (2, 0, 0, String::new());
     }
     match keys::normalize(&record.line) {
-        Some(hex) => (0, 0, hex),
+        Some(hex) => (0, 0, 0, hex),
         None => {
             let phrase = identity(&record.line);
-            (1, phrase.split_whitespace().count(), phrase)
+            let wordlist = hd::language_of(&phrase)
+                .and_then(|found| WORDLIST_ORDER.iter().position(|&l| l == found))
+                .unwrap_or(WORDLIST_ORDER.len());
+            (1, wordlist, phrase.split_whitespace().count(), phrase)
         }
     }
 }
@@ -238,9 +261,9 @@ pub fn merge(existing: Vec<Record>, incoming: Vec<Record>) -> Merged {
         }
     }
 
-    // Sorted last: the index above addresses records by position, so moving
-    // them any earlier would corrupt it.
-    records.sort_by_key(order);
+    // Sorted last: the index above addresses records by position. Cached,
+    // since a phrase's key costs a parse per wordlist.
+    records.sort_by_cached_key(order);
     merged.records = records;
     merged
 }
@@ -435,30 +458,82 @@ mod tests {
     #[test]
     fn phrases_group_by_length_before_spelling() {
         // Arrival order is wrong on both counts: the 24-word phrase first, and
-        // the spellings backwards within each length. A plain alphabetical sort
-        // would interleave the two groups.
-        let short = |first: &str| format!("{first} {}", "abandon ".repeat(10) + "about");
-        let long = |first: &str| format!("{first} {}", "abandon ".repeat(22) + "art");
+        // the spellings backwards within each length. All-zero entropy spells
+        // `abandon …`, all-ones `zoo …`.
+        let phrase = |byte: u8, bytes: usize| {
+            Mnemonic::from_entropy(&vec![byte; bytes])
+                .unwrap()
+                .to_string()
+        };
+        let (short_a, short_z) = (phrase(0, 16), phrase(0xff, 16));
+        let (long_a, long_z) = (phrase(0, 32), phrase(0xff, 32));
         let merged = merge(
             Vec::new(),
             vec![
-                record(&long("abandon"), &[]),
-                record(&short("zebra"), &[]),
-                record(&long("zebra"), &[]),
-                record(&short("abandon"), &[]),
+                record(&long_a, &[]),
+                record(&short_z, &[]),
+                record(&long_z, &[]),
+                record(&short_a, &[]),
             ],
         );
         assert_eq!(
             render(&merged.records),
-            format!(
-                "{}\n{}\n{}\n{}\n",
-                short("abandon"),
-                short("zebra"),
-                long("abandon"),
-                long("zebra")
-            ),
+            format!("{short_a}\n{short_z}\n{long_a}\n{long_z}\n"),
             "12-word phrases first, alphabetically, then the 24-word ones"
         );
+    }
+
+    #[test]
+    fn phrases_group_by_wordlist_before_length() {
+        let phrase = |language, bytes: usize| {
+            Mnemonic::from_entropy_in(language, &vec![0x5a; bytes])
+                .unwrap()
+                .to_string()
+        };
+        let english = phrase(Language::English, 32);
+        let french = phrase(Language::French, 16);
+        let spanish = phrase(Language::Spanish, 16);
+        let japanese = phrase(Language::Japanese, 16);
+        let unknown = "not a phrase at all";
+        let merged = merge(
+            Vec::new(),
+            vec![
+                record(unknown, &[]),
+                record(&spanish, &[]),
+                record(&japanese, &[]),
+                record(&french, &[]),
+                record(PHRASE, &[]),
+                record(&english, &[]),
+                record(KEY, &[]),
+            ],
+        );
+        assert_eq!(
+            render(&merged.records),
+            format!("{KEY}\n{PHRASE}\n{english}\n{spanish}\n{french}\n{japanese}\n{unknown}\n"),
+            "keys, then English by length, then each other wordlist in order, then the rest"
+        );
+    }
+
+    #[test]
+    fn every_wordlist_has_a_place_in_the_order() {
+        for language in Language::ALL {
+            assert!(WORDLIST_ORDER.contains(language), "{language}");
+        }
+    }
+
+    #[test]
+    fn an_accented_phrase_is_one_secret_however_it_was_composed() {
+        let decomposed = Mnemonic::from_entropy_in(Language::French, &[0x05; 16])
+            .unwrap()
+            .to_string();
+        let composed = decomposed.replace("e\u{301}", "\u{e9}");
+        assert_ne!(
+            composed, decomposed,
+            "the test phrase needs an accented word"
+        );
+        let first = merge(Vec::new(), vec![record(&decomposed, &[])]);
+        let second = merge(first.records, vec![record(&composed, &[])]);
+        assert_eq!((second.added, second.unchanged), (0, 1));
     }
 
     #[test]

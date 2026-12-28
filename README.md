@@ -1,6 +1,6 @@
 # allkeys-keycheck
 
-[![Release](https://img.shields.io/github/v/release/jamesbruddick/allkeys-keycheck?color=f7931a)](https://github.com/jamesbruddick/allkeys-keycheck/releases/latest)
+[![Release](https://img.shields.io/github/v/release/jamesruddick/allkeys-keycheck?color=f7931a)](https://github.com/jamesruddick/allkeys-keycheck/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 Find which Bitcoin private keys and BIP39 mnemonic phrases have active
@@ -20,7 +20,7 @@ are sent. `--upload` is the sole exception, and it never happens unless you ask.
 ## Install
 
 Download the zip for your system from the
-[latest release](https://github.com/jamesbruddick/allkeys-keycheck/releases/latest):
+[latest release](https://github.com/jamesruddick/allkeys-keycheck/releases/latest):
 
 | Download | For |
 | --- | --- |
@@ -43,7 +43,7 @@ Every release is signed with build provenance, so you can confirm a download was
 built by this repository's workflow:
 
 ```sh
-gh attestation verify allkeys-keycheck-macos-arm64.zip --repo jamesbruddick/allkeys-keycheck
+gh attestation verify allkeys-keycheck-macos-arm64.zip --repo jamesruddick/allkeys-keycheck
 ```
 
 Or build from source, which needs Rust 1.88 or newer:
@@ -68,7 +68,7 @@ Then point the tool at it, and say where the results should go:
 ```
 
 ```
-  allkeys-keycheck 0.7.5
+  allkeys-keycheck 0.8.0
 
          found  0 on file
       scanning  keys.txt · 1 key · 1 duplicate removed · 1 bad line removed
@@ -104,7 +104,7 @@ network request:
 ```
 
 ```
-  allkeys-keycheck 0.7.5
+  allkeys-keycheck 0.8.0
 
          found  0 on file
       scanning  keys.txt · 1 key · 1 phrase
@@ -155,7 +155,10 @@ One secret per line, of either kind:
 
 - **A hex private key** — 64 characters. A `0x` prefix is accepted, and keys
   that repeat in any casing are collapsed to one.
-- **A BIP39 mnemonic** of 12, 15, 18, 21 or 24 words.
+- **A BIP39 mnemonic** of 12, 15, 18, 21 or 24 words, in any of the ten BIP39
+  wordlists: English, Chinese (Simplified or Traditional), Czech, French,
+  Italian, Japanese, Korean, Portuguese or Spanish. The language is worked out
+  from the words, and accents may be typed however your keyboard writes them.
 
 Blank lines and `#` comments are ignored. Any line with more than one word is
 read as a mnemonic, so a phrase with a word missing is reported as a bad phrase
@@ -288,14 +291,17 @@ is read and merged into, never replaced:
 
 - Secrets already on file stay, in their original spelling, even if this run's
   input never mentioned them.
-- Nothing is written twice. `0xAB…` and `ab…` are one key; a phrase respaced or
-  recased is one wallet. Re-running the same scan changes nothing, and widening
-  `--indices` adds only what the shallower run never reached.
+- Nothing is written twice. `0xAB…` and `ab…` are one key; a phrase respaced,
+  recased or with its accents written differently is one wallet. Re-running the
+  same scan changes nothing, and widening `--indices` adds only what the
+  shallower run never reached.
 - Comments you add by hand are preserved, travelling with the secret they sit
   above.
 - The file is **sorted** — keys first, ascending by value, then phrases grouped
-  by word count and alphabetical within each group. It reads the same however
-  many runs it took to build, so a diff shows only what was added.
+  by language, then by word count, and alphabetical within each group. The
+  languages run English, Spanish, French, Italian, Portuguese, Czech, Japanese,
+  Korean, Chinese (Simplified), then Chinese (Traditional). It reads the same
+  however many runs it took to build, so a diff shows only what was added.
 
 What each batch found leads the row, and what the ledger did with it follows
 in grey — this batch's contribution first, then the running total it is news

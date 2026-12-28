@@ -277,6 +277,38 @@ pub fn looks_like_mnemonic(line: &str) -> bool {
     line.split_whitespace().count() > 1
 }
 
+/// A phrase read in the first BIP39 wordlist whose checksum it passes.
+///
+/// Each list is tried rather than detected from the words, which can fit
+/// several: the Chinese lists share most characters, English and French about
+/// a hundred words. The seed hashes the words, not the list, so a phrase valid
+/// in two is one wallet either way.
+fn mnemonic_of(raw: &str) -> Result<Mnemonic, bip39::Error> {
+    // Wordlists are decomposed; a keyboard types `é` as one code point.
+    let mut text = std::borrow::Cow::Borrowed(raw);
+    Mnemonic::normalize_utf8_cow(&mut text);
+
+    if let Some(mnemonic) = Language::ALL
+        .iter()
+        .find_map(|&language| Mnemonic::parse_in_normalized(language, &text).ok())
+    {
+        return Ok(mnemonic);
+    }
+    // Name why: a word no list holds, or a checksum.
+    Err(match Mnemonic::language_of(&*text) {
+        Ok(language) => Mnemonic::parse_in_normalized(language, &text)
+            .err()
+            .unwrap_or(bip39::Error::InvalidChecksum),
+        Err(bip39::Error::AmbiguousLanguages(_)) => bip39::Error::InvalidChecksum,
+        Err(e) => e,
+    })
+}
+
+/// The wordlist a phrase belongs to, or `None` for one that is not valid BIP39.
+pub fn language_of(phrase: &str) -> Option<Language> {
+    mnemonic_of(phrase).ok().map(|m| m.language())
+}
+
 /// A parsed phrase and the seed it unlocks.
 ///
 /// Parsing is separate from derivation because the seed alone identifies the
@@ -300,8 +332,7 @@ pub fn parse(raw: &str, passphrase: &str) -> Result<Phrase, String> {
     }
     // Checksum failures land here: a phrase with one wrong word has the right
     // length and fails only this step.
-    let mnemonic = Mnemonic::parse_in(Language::English, raw)
-        .map_err(|e| format!("not a valid mnemonic ({e})"))?;
+    let mnemonic = mnemonic_of(raw).map_err(|e| format!("not a valid mnemonic ({e})"))?;
 
     let seed = mnemonic.to_seed(passphrase);
     Ok(Phrase {
@@ -983,6 +1014,47 @@ mod tests {
             assert!(looks_like_mnemonic(&phrase));
             assert!(parse(&phrase, "").is_ok(), "phrase: {phrase}");
         }
+    }
+
+    /// The BIP39 seed of a phrase built in one wordlist, as the id `parse`
+    /// should arrive at from its words alone.
+    fn seed_id(language: Language, entropy: &[u8]) -> (String, String) {
+        let mnemonic = Mnemonic::from_entropy_in(language, entropy).unwrap();
+        (mnemonic.to_string(), hex_of(&mnemonic.to_seed("")))
+    }
+
+    #[test]
+    fn every_wordlist_parses_and_is_named() {
+        for &language in Language::ALL {
+            let (phrase, id) = seed_id(language, &[0x5a; 16]);
+            match parse(&phrase, "") {
+                Ok(parsed) => assert_eq!(parsed.id(), id, "{language}"),
+                Err(e) => panic!("{language}: {e}"),
+            }
+            assert_eq!(language_of(&phrase), Some(language), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn an_accented_phrase_typed_precomposed_is_the_same_wallet() {
+        // Wordlists are decomposed; a keyboard types `é` as one code point.
+        let (phrase, id) = seed_id(Language::French, &[0x05; 16]);
+        let typed = phrase.replace("e\u{301}", "\u{e9}");
+        assert_ne!(typed, phrase, "the test phrase needs an accented word");
+        assert_eq!(parse(&typed, "").map(|p| p.id()).ok(), Some(id));
+    }
+
+    #[test]
+    fn a_japanese_phrase_may_be_spaced_ideographically() {
+        let (phrase, id) = seed_id(Language::Japanese, &[0x5a; 16]);
+        let typed = phrase.replace(' ', "\u{3000}");
+        assert_eq!(parse(&typed, "").map(|p| p.id()).ok(), Some(id));
+    }
+
+    #[test]
+    fn a_word_in_no_wordlist_is_named_as_such() {
+        let err = rejection(&PHRASE.replace("about", "zzzz"));
+        assert!(err.contains("unknown word"), "message: {err}");
     }
 
     #[test]
