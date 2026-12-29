@@ -6,7 +6,7 @@
 Find which Bitcoin private keys and BIP39 mnemonic phrases have active
 addresses.
 
-Give it a text file of hex private keys and mnemonic phrases. It derives every
+Give it a text file of private keys, as hex or WIF, and mnemonic phrases. It derives every
 address each one controls — five address formats, and for a phrase thousands of
 derivation paths — looks them up on blockchain.info, and reports the ones with a
 transaction history. Findings accumulate in a ledger across runs, and can
@@ -68,11 +68,11 @@ Then point the tool at it, and say where the results should go:
 ```
 
 ```
-  allkeys-keycheck 0.8.0
+  allkeys-keycheck 0.8.1
 
          found  0 on file
       scanning  keys.txt · 1 key · 1 duplicate removed · 1 bad line removed
-                line 3: not a 32-byte hex key or a BIP39 phrase
+                line 3: not a hex or WIF private key, or a BIP39 phrase
                 written to rejected.txt · 1 on file
         lookup  blockchain.info · 5 addresses · 1 request · 0.4s
          found  1 of 1 key active · 1 new · 1 on file
@@ -104,7 +104,7 @@ network request:
 ```
 
 ```
-  allkeys-keycheck 0.8.0
+  allkeys-keycheck 0.8.1
 
          found  0 on file
       scanning  keys.txt · 1 key · 1 phrase
@@ -147,14 +147,18 @@ branch is summarised by its two ends.
 5. **Write.** Findings are merged into the ledger, into the `-o` file, and into
    the upload. Then the lines just scanned leave the input.
 
-Steps 2 to 5 run **a hundred phrases at a time**. See [Batches](#batches).
+Steps 2 to 5 run **ten thousand keys, or a hundred phrases, at a time**. See [Batches](#batches).
 
 ## Input
 
-One secret per line, of either kind:
+One secret per line, of any of these kinds:
 
 - **A hex private key** — 64 characters. A `0x` prefix is accepted, and keys
   that repeat in any casing are collapsed to one.
+- **A WIF private key** — 51 or 52 characters, usually starting with `5`, `K` or
+  `L`. It is converted to hex and scanned under all five address formats,
+  whichever one the WIF was exported for. A WIF and a hex line for the same key
+  are collapsed to one.
 - **A BIP39 mnemonic** of 12, 15, 18, 21 or 24 words, in any of the ten BIP39
   wordlists: English, Chinese (Simplified or Traditional), Czech, French,
   Italian, Japanese, Korean, Portuguese or Spanish. The language is worked out
@@ -162,13 +166,13 @@ One secret per line, of either kind:
 
 Blank lines and `#` comments are ignored. Any line with more than one word is
 read as a mnemonic, so a phrase with a word missing is reported as a bad phrase
-rather than as a bad hex key. Lines that are neither are named — the first few
+rather than as a bad key. Lines that are neither are named — the first few
 by line number, then a count — and taken out before the scan starts:
 
 ```
       scanning  keys.txt · 2 keys · 3 bad lines removed
                 line 2: 3 words: a mnemonic has 12, 15, 18, 21 or 24
-                line 7: not a 32-byte hex key or a BIP39 phrase
+                line 7: not a hex or WIF private key, or a BIP39 phrase
                 written to rejected.txt · 3 on file
 ```
 
@@ -217,9 +221,10 @@ change.
 
 ### Batches
 
-Bare keys are scanned first, all together. The phrases then follow **a hundred
-at a time** — `--phrase-batch` sets the number — each batch carried the whole
-way, derived, queried, expanded, written and uploaded, before the next starts:
+Bare keys are scanned first, **ten thousand at a time**. The phrases then follow
+**a hundred at a time**. `--key-batch` and `--phrase-batch` set the numbers. Each
+batch is carried the whole way, derived, queried, expanded, written and uploaded,
+before the next starts:
 
 ```
          batch  100 keys
@@ -241,18 +246,17 @@ Two things follow, both of which matter on a long run:
 - **Findings reach the destination as they are made.** A run that dies in batch
   30 keeps everything the first 29 found.
 - **Memory stays flat.** One batch of addresses is held at a time, so a file of
-  a hundred phrases and a file of fifty thousand cost the same to scan.
+  a hundred phrases and a file of fifty thousand need the same memory to scan.
 
 Bare keys go first wherever they sit in the file: they are cheap — five
-addresses each, one request for thousands — so that whole part of the input is
-answered and on disk before the expensive part begins. They are one batch
-however many there are, so they carry a count rather than a position; the
-numbering runs over the phrase batches. A run that takes a single pass prints no
-headings at all.
+addresses each — so that whole part of the input is answered and on disk before
+the expensive part begins. Keys and phrases never share a batch and are numbered
+separately; a lone batch of either carries a count rather than a position. A run
+that takes a single pass prints no headings at all.
 
 Batches never change what a scan finds, only when it lands. Lower
-`--phrase-batch` to see results sooner on a slow scan; raise it to spend fewer,
-fuller requests on a fast one.
+`--key-batch` or `--phrase-batch` to see results sooner on a slow scan; raise
+them to spend fewer, fuller requests on a fast one.
 
 Not to be confused with `--api-batch`, which is how many addresses go into one
 request.
@@ -281,7 +285,7 @@ file and the ledger alike.
 
 Results are written **one secret per line**, in a format that is itself valid
 input, so either file can be fed straight back in. A hex key is written back as
-it was typed. A mnemonic is written as **both** the child keys that hit and the
+it was typed, and a WIF key as hex. A mnemonic is written as **both** the child keys that hit and the
 phrase itself — the keys are what spend the coins, the phrase is what restores
 the wallet.
 
@@ -350,6 +354,32 @@ config, moves it.
 
 `--dry-run` writes nothing here, and takes nothing out of the input, so the same
 lines are still there to be written by the run that follows.
+
+### The unsent file
+
+With `--upload`, every batch's keys are written to `unsent.txt` before they are
+sent, and the file is removed once allkeys.directory has accepted them all.
+
+This matters because the ledger is written first. A batch whose upload fails
+already has its keys in `found.txt`, so the next run would skip them as already
+found and they would never be sent. Instead they wait in `unsent.txt`, and the
+next run with `--upload` sends them before it scans anything:
+
+```
+         found  1,204 on file
+        unsent  250 keys waiting · sending first
+      uploaded  250 new finds accepted
+```
+
+If that upload fails too, the run stops there, before any lookups, with the keys
+still in the file. A run without `--upload` only reports them:
+
+```
+        unsent  250 keys waiting · pass -u to send them
+```
+
+The file is created `0600`, like the ledger, and holds bare hex keys, one per
+line. `--unsent`, or `unsent = "..."` in the config, moves it.
 
 ## Address formats
 
@@ -569,12 +599,14 @@ never happens on its own:
 - A missing API key fails before the scan starts, not after it.
 - `--dry-run` never uploads, whatever else is passed.
 
-Keys are sent as normalised 64-character lowercase hex, so a `0x` prefix or
-uppercase in your input cannot produce a rejected request. Rate limiting (429),
+Keys are sent as normalised 64-character lowercase hex, so WIF, a `0x`
+prefix or uppercase in your input cannot produce a rejected request. Rate limiting (429),
 outages (503) and other 5xx responses retry with exponential backoff; a rejected
 key or a bad token fails immediately with the server's own message, since
-retrying cannot fix either. A failed upload leaves the input untouched, so the
-run can be repeated.
+retrying cannot fix either. If Cloudflare challenges the request as a possible
+bot, which a VPN or proxy often triggers, the run says so rather than printing
+the challenge page. A failed upload leaves its keys in `unsent.txt`, and the next
+run with `--upload` sends them first. See [The unsent file](#the-unsent-file).
 
 ## Configuration
 
@@ -592,6 +624,7 @@ Either way it arrives ready to run, so you change only what you want changed:
 input    = "input.txt"
 found    = "found.txt"
 rejected = "rejected.txt"
+unsent   = "unsent.txt"
 output   = "output.txt"
 upload   = false
 
@@ -645,12 +678,14 @@ environment variables for anyone who prefers them.
 | `-o, --output <FILE>` | `output` in config | Merge the findings into a file |
 | `--found <FILE>` | `found.txt` | Ledger of everything found, and the input's skip-list |
 | `--rejected <FILE>` | `rejected.txt` | Where the input's unreadable lines are kept |
+| `--unsent <FILE>` | `unsent.txt` | Where found keys wait until an upload is accepted |
 | `-u, --upload` | — | Submit found keys to allkeys.directory |
 | `--allkeys-api-key <KEY>` | config / `$ALLKEYS_API_KEY` | allkeys.directory key, required by `--upload` |
 | **Network** | | |
 | `-c, --concurrency <N>` | `8` | API requests to keep in flight at once (max 16) |
 | `-d, --delay <MS>` | `0` | Pause each connection after a successful API request |
 | `--api-batch <N>` | `1500` | Max addresses per API request — also the maximum accepted |
+| `--key-batch <N>` | `10000` | How many bare keys to carry through the run at a time |
 | `--phrase-batch <N>` | `100` | How many phrases to carry through the run at a time |
 | `--blockchain-api-key <KEY>` | config / `$BLOCKCHAIN_API_KEY` | blockchain.info key, raises the rate limit |
 | **Configuration** | | |
@@ -740,7 +775,7 @@ address, rather than writing a findings file that quietly omits it.
   are sent to blockchain.info.
 - **`--upload` is the only thing that ever sends a key off the machine**, and it
   requires the flag every time.
-- **The ledger, `rejected.txt` and the `-o` file are created `0600`** — readable
+- **The ledger, `rejected.txt`, `unsent.txt` and the `-o` file are created `0600`** — readable
   only by you —
   because a world-readable list of spendable keys is a much worse outcome than a
   failed write. The ledger is written on every run, so a scan that finds

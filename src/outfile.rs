@@ -53,8 +53,8 @@ impl Merged {
     }
 }
 
-/// The identity two spellings of one secret share: `0xAB…` and `ab…` are one
-/// key, and a phrase respaced, recased or accented differently is one wallet.
+/// The identity two spellings of one secret share: `0xAB…`, `ab…` and the WIF
+/// form are one key, and a phrase respaced, recased or accented differently is one wallet.
 pub fn identity(line: &str) -> String {
     let trimmed = keys::clean(line);
     if let Some(hex) = keys::normalize(trimmed) {

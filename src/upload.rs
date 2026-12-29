@@ -94,6 +94,18 @@ fn send(
 
         let retry_message = match outcome {
             Ok(response) => {
+                // Cloudflare's browser check, often shown to VPN and proxy
+                // addresses. Its page is HTML no client here can answer.
+                if response
+                    .headers()
+                    .get("cf-mitigated")
+                    .is_some_and(|value| value == "challenge")
+                {
+                    return Err("allkeys.directory's firewall challenged the upload as \
+                                a possible bot, which a VPN or proxy often triggers. \
+                                Turn it off and run again."
+                        .to_string());
+                }
                 let status = response.status();
                 let text = response.text().unwrap_or_default();
 

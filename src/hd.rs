@@ -272,7 +272,7 @@ fn index(text: &str, which: &str) -> Result<u32, String> {
 /// Whether a line is an attempt at a mnemonic rather than a key.
 ///
 /// Deliberately just "more than one word": a 13-word line is a mnemonic with a
-/// word missing, which is more useful to report than a bad hex key.
+/// word missing, which is more useful to report than a bad key.
 pub fn looks_like_mnemonic(line: &str) -> bool {
     line.split_whitespace().count() > 1
 }

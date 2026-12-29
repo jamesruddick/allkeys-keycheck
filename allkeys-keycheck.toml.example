@@ -18,6 +18,11 @@ found = "found.txt"
 # typo in a phrase being thrown away.
 rejected = "rejected.txt"
 
+# Where found keys wait until allkeys.directory has accepted them. Only used
+# with upload: a failed upload leaves its keys here, and the next upload sends
+# them first. The file is removed once it is empty.
+unsent = "unsent.txt"
+
 # Where the findings are saved. Merged into, never replaced. A run needs this,
 # upload, or both.
 output = "output.txt"
@@ -50,6 +55,9 @@ upload = false
 # How many API requests to keep in flight at once. This is what makes a large
 # scan finish; lower it to be gentler on blockchain.info. Maximum 16.
 # concurrency = 8
+
+# How many bare keys to carry through the run at a time.
+# key-batch = 10000
 
 # How many phrases to carry through the run at a time.
 # phrase-batch = 100

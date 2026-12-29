@@ -1,4 +1,4 @@
-//! Read hex private keys and BIP39 mnemonics, derive their Bitcoin addresses,
+//! Read private keys and BIP39 mnemonics, derive their Bitcoin addresses,
 //! and report which of them control an address that has been used on-chain.
 
 mod api;
@@ -8,6 +8,7 @@ mod http;
 mod keys;
 mod outfile;
 mod ui;
+mod unsent;
 mod upload;
 
 use std::collections::{HashMap, HashSet};
@@ -50,8 +51,13 @@ const MAX_LISTED_ADDRESSES: usize = 32;
 ///
 /// A phrase is hundreds of addresses at the default range, so without batching
 /// a large file would be held in memory at once and nothing would reach the
-/// output file until the last phrase was queried. Bare keys are not counted.
+/// output file until the last phrase was queried. Bare keys have their own.
 const PHRASES_PER_BATCH: u64 = 100;
+
+/// The same for bare keys. A key is only five addresses, so far more of them
+/// make a batch of similar size: enough to keep every connection busy with full
+/// requests.
+const KEYS_PER_BATCH: u64 = 10_000;
 
 /// Examples and the one rule a first run can trip over, shown under both `-h`
 /// and `--help`.
@@ -67,7 +73,8 @@ folder scans with a bare `allkeys-keycheck`. Flags win over the file.
 
 Results need somewhere to go: pass -o, -u, or both, unless --dry-run. Findings
 also accumulate in found.txt, which the input is filtered against, so nothing is
-ever scanned twice. Lines that named no secret go to rejected.txt.";
+ever scanned twice. Lines that named no secret go to rejected.txt, and keys an
+upload could not send wait in unsent.txt for the next one.";
 
 #[derive(Parser)]
 // `version` so a downloaded binary can say what it is without starting a scan.
@@ -95,8 +102,8 @@ ever scanned twice. Lines that named no secret go to rejected.txt.";
 struct Args {
     /// Text file of secrets to scan, one per line
     ///
-    /// Each line is a hex private key or a BIP39 phrase of 12, 15, 18, 21 or 24
-    /// words, in any BIP39 language. Blank lines and `#` comments are skipped.
+    /// Each line is a hex or WIF private key, or a BIP39 phrase of 12, 15, 18,
+    /// 21 or 24 words, in any BIP39 language. Blank lines and `#` comments are skipped.
     ///
     /// The file is a queue: each batch's lines leave as that batch finishes, so
     /// an interrupted run resumes where it stopped. `--dry-run` leaves the file
@@ -234,7 +241,7 @@ struct Args {
 
     /// Where the input's unreadable lines are kept
     ///
-    /// A line that named neither a hex key nor a BIP39 phrase leaves the input
+    /// A line that named neither a private key nor a BIP39 phrase leaves the input
     /// before the scan starts, since nothing will ever be scanned from it. It
     /// is written here first, so a typo in a phrase you care about is not
     /// simply deleted.
@@ -249,6 +256,19 @@ struct Args {
         help_heading = "Results"
     )]
     rejected: PathBuf,
+
+    /// Where found keys wait until allkeys.directory has accepted them
+    ///
+    /// Every upload queues its keys here first and removes the file once the
+    /// server has taken them all. A failed upload leaves them in place, and the
+    /// next run with --upload sends them before it scans anything.
+    #[arg(
+        long,
+        default_value = "unsent.txt",
+        value_name = "FILE",
+        help_heading = "Results"
+    )]
+    unsent: PathBuf,
 
     /// Submit the keys that were found to allkeys.directory
     ///
@@ -320,11 +340,24 @@ struct Args {
     )]
     api_batch: usize,
 
+    /// How many bare keys to carry through the run at a time
+    ///
+    /// The same as --phrase-batch, for keys. They are scanned before the
+    /// phrases, and are only five addresses each, so a batch holds far more.
+    #[arg(
+        long,
+        default_value_t = KEYS_PER_BATCH,
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "N",
+        help_heading = "Network"
+    )]
+    key_batch: u64,
+
     /// How many phrases to carry through the run at a time
     ///
     /// Each batch is derived, queried, expanded and written before the next one
     /// starts, so findings land as they are made and only one batch of
-    /// addresses is held in memory. Bare keys are not counted towards it.
+    /// addresses is held in memory. Bare keys are batched by --key-batch.
     ///
     /// Lower it to see results sooner on a slow scan; raise it to spend fewer,
     /// fuller requests on a fast one.
@@ -464,6 +497,11 @@ fn merge_config(
     {
         args.rejected = rejected;
     }
+    if unset(matches, "unsent")
+        && let Some(unsent) = config.unsent
+    {
+        args.unsent = unsent;
+    }
     if unset(matches, "indices")
         && let Some(indices) = config.indices
     {
@@ -515,6 +553,16 @@ fn merge_config(
             ));
         }
         args.concurrency = concurrency;
+    }
+    if unset(matches, "key_batch")
+        && let Some(batch) = config.key_batch
+    {
+        if batch == 0 {
+            return Err("key-batch = 0 in the config file: a batch of no \
+                        keys would never get through the input"
+                .into());
+        }
+        args.key_batch = batch;
     }
     if unset(matches, "phrase_batch")
         && let Some(batch) = config.phrase_batch
@@ -617,6 +665,7 @@ fn run(args: &Args, ui: &Ui, config_file: Option<&Path>) -> Result<(), String> {
     // Read before the input, since what is on file here will not be looked up
     // again. Reported first too, so the rows read in working order.
     let ledger = open_ledger(args, ui)?;
+    send_unsent(args, upload_token.as_deref(), ui)?;
 
     let text = fs::read_to_string(input)
         .map_err(|e| format!("could not read {}: {e}", input.display()))?;
@@ -769,11 +818,15 @@ fn run(args: &Args, ui: &Ui, config_file: Option<&Path>) -> Result<(), String> {
 
     // One batch at a time, all the way through: findings are on disk before
     // the next batch starts, and only one batch of addresses is in memory.
-    let batches = in_batches(parsed.inputs, args.phrase_batch as usize);
+    let batches = in_batches(
+        parsed.inputs,
+        args.key_batch as usize,
+        args.phrase_batch as usize,
+    );
     let total = batches.len();
-    // Keys are one pass however many there are, so only the phrase batches are
-    // numbered.
-    let numbered = batches.iter().filter(|b| holds_phrases(b)).count();
+    // Every key batch comes before the first phrase batch, so this is also where
+    // the phrases' own numbering starts.
+    let key_batches = batches.iter().filter(|b| !holds_phrases(b)).count();
 
     let client = match args.dry_run {
         true => None,
@@ -785,17 +838,20 @@ fn run(args: &Args, ui: &Ui, config_file: Option<&Path>) -> Result<(), String> {
         )?),
     };
     let mut found = 0;
-    let mut numbering = 0;
 
     // Fixed for the run: every account `--accounts` reaches, each at the span
     // `--indices` asked for.
     let plan = hd::Plan::opening(&args.indices, args.accounts);
 
-    for batch in batches {
+    for (index, batch) in batches.into_iter().enumerate() {
         // Only worth a heading when there is more than one batch.
         if total > 1 {
             ui.gap();
-            ui.row("batch", &heading(&batch, &mut numbering, numbered, ui));
+            let (position, of) = match index < key_batches {
+                true => (index + 1, key_batches),
+                false => (index - key_batches + 1, total - key_batches),
+            };
+            ui.row("batch", &heading(&batch, position, of, ui));
         }
 
         // Noted before `derive_all` consumes the batch: these lines leave the
@@ -849,7 +905,7 @@ fn run(args: &Args, ui: &Ui, config_file: Option<&Path>) -> Result<(), String> {
         // Every batch sends its own findings, so an interrupted run has already
         // submitted what it found up to that point.
         if let (Some(token), false) = (&upload_token, active.is_empty()) {
-            upload_keys(&active, token, ui)?;
+            upload_keys(&active, token, &args.unsent, ui)?;
         }
 
         // Last, once every destination has taken its copy: anything that failed
@@ -996,39 +1052,39 @@ impl Queue {
     }
 }
 
-/// Split the input into batches: every bare key first, in one batch, then the
-/// phrases `per_batch` at a time.
+/// Split the input into batches: the bare keys first, `keys_per_batch` at a
+/// time, then the phrases `phrases_per_batch` at a time.
 ///
-/// Keys go first because they are cheap — five addresses each, one request for
-/// thousands — so that part of the input is answered and on disk before the
-/// expensive part begins. They are never split; phrases are what make a run
-/// large.
-fn in_batches(inputs: Vec<Input>, per_batch: usize) -> Vec<Vec<Input>> {
+/// Keys go first because they are cheap — five addresses each — so that part of
+/// the input is answered and on disk before the expensive part begins. The two
+/// never share a batch.
+fn in_batches(
+    inputs: Vec<Input>,
+    keys_per_batch: usize,
+    phrases_per_batch: usize,
+) -> Vec<Vec<Input>> {
     // Stable, so within each group the file's order survives.
     let (keys, phrases): (Vec<Input>, Vec<Input>) = inputs
         .into_iter()
         .partition(|input| matches!(input.kind, InputKind::Key(_)));
 
-    let mut batches = Vec::new();
-    if !keys.is_empty() {
-        batches.push(keys);
-    }
-
-    let mut current = Vec::with_capacity(per_batch);
-    for phrase in phrases {
-        current.push(phrase);
-        if current.len() == per_batch {
-            batches.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        batches.push(current);
-    }
+    let mut batches = split(keys, keys_per_batch);
+    batches.extend(split(phrases, phrases_per_batch));
 
     // An empty input is still one batch, so the run reports an empty scan
     // rather than doing nothing silently.
     if batches.is_empty() {
         batches.push(Vec::new());
+    }
+    batches
+}
+
+/// Cut a list into runs of at most `size`, in order.
+fn split(inputs: Vec<Input>, size: usize) -> Vec<Vec<Input>> {
+    let mut batches = Vec::new();
+    let mut rest = inputs.into_iter().peekable();
+    while rest.peek().is_some() {
+        batches.push(rest.by_ref().take(size).collect());
     }
     batches
 }
@@ -1040,28 +1096,27 @@ fn holds_phrases(batch: &[Input]) -> bool {
         .any(|input| matches!(input.kind, InputKind::Phrase(_)))
 }
 
-/// The heading over one batch: what it holds, and for a phrase batch how far
-/// through the phrases it is.
-///
-/// Keys are a single pass whatever their number, so they get a count and no
-/// position. Phrase batches are numbered only when there is more than one.
-fn heading(batch: &[Input], numbering: &mut usize, numbered: usize, ui: &Ui) -> String {
-    let size = ui::commas(batch.len() as u64);
-
-    if !holds_phrases(batch) {
-        return format!("{size} key{}", plural(batch.len()));
-    }
-
-    *numbering += 1;
-    let phrases = format!("{size} phrase{}", plural(batch.len()));
-    if numbered == 1 {
-        return phrases;
+/// The heading over one batch: what it holds, and how far through its own kind
+/// it is. Keys and phrases are numbered apart, and only when there is more than
+/// one batch of them.
+fn heading(batch: &[Input], position: usize, of: usize, ui: &Ui) -> String {
+    let kind = match holds_phrases(batch) {
+        true => "phrase",
+        false => "key",
+    };
+    let size = format!(
+        "{} {kind}{}",
+        ui::commas(batch.len() as u64),
+        plural(batch.len())
+    );
+    if of == 1 {
+        return size;
     }
     format!(
         "{} of {} {}",
-        ui::commas(*numbering as u64),
-        ui::commas(numbered as u64),
-        ui.dim(&format!("· {phrases}"))
+        ui::commas(position as u64),
+        ui::commas(of as u64),
+        ui.dim(&format!("· {size}"))
     )
 }
 
@@ -1070,8 +1125,28 @@ fn heading(batch: &[Input], numbering: &mut usize, numbered: usize, ui: &Ui) -> 
 /// The keys are counted, never listed: printing them on the way past would put
 /// them in a scrollback buffer, a piped log, or a pasted terminal session. The
 /// counts say what happened; the output file holds the keys.
-fn upload_keys(active: &[String], token: &str, ui: &Ui) -> Result<(), String> {
-    let summary = upload::submit(active, token, ui)?;
+///
+/// The keys go into the unsent file first and leave it only once the server
+/// has accepted them, so a failed upload is picked up by the next run rather
+/// than lost behind the ledger. Leftovers from an earlier run go with them.
+fn upload_keys(active: &[String], token: &str, unsent_path: &Path, ui: &Ui) -> Result<(), String> {
+    let waiting = unsent::queue(unsent_path, active)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let summary = upload::submit(&waiting, token, ui).map_err(|e| {
+        format!(
+            "{e}\n{} key{} kept in {}, and the next run with --upload sends {} first",
+            ui::commas(waiting.len() as u64),
+            plural(waiting.len()),
+            unsent_path.display(),
+            match waiting.len() {
+                1 => "it",
+                _ => "them",
+            }
+        )
+    })?;
+    unsent::clear(unsent_path)?;
     let mut facts = vec![format!(
         "{} new find{} accepted",
         ui::commas(summary.accepted as u64),
@@ -1085,6 +1160,34 @@ fn upload_keys(active: &[String], token: &str, ui: &Ui) -> Result<(), String> {
     }
     ui.row_good("uploaded", &facts.join(&ui.dim(" · ")));
     Ok(())
+}
+
+/// Report keys an earlier upload could not send, and send them before the scan
+/// when this run uploads. A run that stops here has scanned nothing, so a
+/// broken upload is found out before an hour of lookups rather than after.
+fn send_unsent(args: &Args, token: Option<&str>, ui: &Ui) -> Result<(), String> {
+    let waiting = unsent::pending(&args.unsent)?.len();
+    if waiting == 0 {
+        return Ok(());
+    }
+    let count = format!(
+        "{} key{} waiting",
+        ui::commas(waiting as u64),
+        plural(waiting)
+    );
+    let Some(token) = token else {
+        let hint = match args.dry_run {
+            true => "sent by the next run with --upload",
+            false => "pass -u to send them",
+        };
+        ui.row("unsent", &with_aside(count, &[hint.to_string()], ui));
+        return Ok(());
+    };
+    ui.row(
+        "unsent",
+        &with_aside(count, &["sending first".to_string()], ui),
+    );
+    upload_keys(&[], token, &args.unsent, ui)
 }
 
 /// What to call the things this input holds, pluralized for `count`. A file of
@@ -1266,7 +1369,7 @@ enum InputKind {
     /// A parsed phrase, seed and all. Kept rather than re-parsed so stretching
     /// the seed — the expensive half of reading a wordlist — is paid for once.
     Phrase(hd::Phrase),
-    /// A hex key, normalized.
+    /// A hex or WIF key, normalized to hex.
     Key(String),
 }
 
@@ -1292,7 +1395,7 @@ fn classify(line: &str, passphrase: &str) -> Result<InputKind, String> {
     }
     keys::normalize(line)
         .map(InputKind::Key)
-        .ok_or_else(|| "not a 32-byte hex key or a BIP39 phrase".to_string())
+        .ok_or_else(|| "not a hex or WIF private key, or a BIP39 phrase".to_string())
 }
 
 /// What a parse of the input file produced.
@@ -1329,7 +1432,7 @@ impl Parsed {
 ///
 /// A line is read as a mnemonic as soon as it holds more than one word, which
 /// is what lets a phrase with a word missing be reported as a bad phrase rather
-/// than a bad hex key.
+/// than a bad key.
 ///
 /// Nothing is derived here: that is most of the work of a run, and is left to
 /// the caller.
@@ -2011,7 +2114,7 @@ struct Findings {
 /// Work out what to write and what to send for the secrets that hit.
 ///
 /// A bare key is recorded as typed, since the output file echoes the input's
-/// spelling, but sent as normalized hex. A mnemonic is recorded as both the
+/// spelling, or as hex if it was WIF, and always sent as normalized hex. A mnemonic is recorded as both the
 /// child keys that hit — keeping the file a flat list of spendable 32-byte keys
 /// — and the phrase itself, which is what restores the wallet. Only the
 /// children are sent; the API cannot accept a phrase.
@@ -2256,12 +2359,14 @@ mod tests {
         assert_eq!(args.output.as_deref(), Some(Path::new("output.txt")));
         assert_eq!(args.found, Path::new("found.txt"));
         assert_eq!(args.rejected, Path::new("rejected.txt"));
+        assert_eq!(args.unsent, Path::new("unsent.txt"));
 
         // The rest are the defaults written out, so copying the file changes
         // nothing about how a scan behaves.
         assert_eq!(args.indices.count(), Some(10));
         assert_eq!(args.api_batch, api::MAX_API_BATCH);
         assert_eq!(args.concurrency, api::DEFAULT_CONCURRENCY);
+        assert_eq!(args.key_batch, KEYS_PER_BATCH);
         assert_eq!(args.phrase_batch, PHRASES_PER_BATCH);
         assert_eq!(args.delay, 0);
         assert_eq!(args.passphrase, "");
@@ -2800,11 +2905,24 @@ mod tests {
         Ok(args)
     }
 
-    /// A batch of no phrases would never get through the input.
+    /// A batch of nothing would never get through the input.
     #[test]
-    fn a_phrase_batch_of_zero_is_refused() {
-        assert!(Args::try_parse_from(["allkeys-keycheck", "--phrase-batch", "0"]).is_err());
-        assert!(merged(&["allkeys-keycheck"], "phrase-batch = 0\n").is_err());
+    fn a_key_or_phrase_batch_of_zero_is_refused() {
+        for name in ["key-batch", "phrase-batch"] {
+            let flag = format!("--{name}");
+            assert!(Args::try_parse_from(["allkeys-keycheck", &flag, "0"]).is_err());
+            assert!(merged(&["allkeys-keycheck"], &format!("{name} = 0\n")).is_err());
+        }
+    }
+
+    /// The config file sets the key batch, and a flag wins over it.
+    #[test]
+    fn the_key_batch_is_read_from_the_config() {
+        let config = "key-batch = 7\n";
+        let args = merged(&["allkeys-keycheck"], config).unwrap();
+        assert_eq!(args.key_batch, 7);
+        let args = merged(&["allkeys-keycheck", "--key-batch", "3"], config).unwrap();
+        assert_eq!(args.key_batch, 3);
     }
 
     /// A request carrying no addresses asks the API about nothing, and a scan
@@ -2906,19 +3024,22 @@ mod tests {
         assert_eq!(upload_token(&args).unwrap().as_deref(), Some("ak_test"));
     }
 
-    /// The two batch sizes are different things — addresses per request and
-    /// phrases per pass — so neither stands in for the other.
+    /// The batch sizes are different things — addresses per request, and keys or
+    /// phrases per pass — so none stands in for another.
     #[test]
-    fn the_two_batch_sizes_are_separate() {
+    fn the_batch_sizes_are_separate() {
         let matches = Args::command().get_matches_from([
             "allkeys-keycheck",
             "--api-batch",
             "900",
+            "--key-batch",
+            "70",
             "--phrase-batch",
             "5",
         ]);
         let args = Args::from_arg_matches(&matches).unwrap();
         assert_eq!(args.api_batch, 900);
+        assert_eq!(args.key_batch, 70);
         assert_eq!(args.phrase_batch, 5);
     }
 
@@ -3069,37 +3190,44 @@ mod tests {
             .collect()
     }
 
-    /// Every key goes in the first batch, wherever the file had it, and the
-    /// phrases follow `per_batch` at a time.
+    /// Keys go first, wherever the file had them, and each kind is split at
+    /// its own size.
     #[test]
-    fn keys_come_first_then_phrases_in_batches() {
+    fn keys_come_first_and_each_kind_has_its_own_batch_size() {
         let input: Vec<Input> = "kppkpkpk".chars().map(line).collect();
-        let batches = in_batches(input, 2);
-
-        let shapes: Vec<String> = batches.iter().map(|b| kinds(b)).collect();
-        assert_eq!(shapes, ["kkkk", "pp", "pp"]);
+        let shapes: Vec<String> = in_batches(input, 3, 2).iter().map(|b| kinds(b)).collect();
+        assert_eq!(shapes, ["kkk", "k", "pp", "pp"]);
     }
 
-    /// A file of only keys is one batch however long: five addresses each is
-    /// not what makes a run large.
+    /// A file of only keys splits evenly, with no empty batch at the end.
     #[test]
-    fn keys_alone_are_never_split() {
+    fn keys_alone_are_split() {
         let input: Vec<Input> = (0..10).map(|_| line('k')).collect();
-        let batches = in_batches(input, 2);
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].len(), 10);
+        let sizes: Vec<usize> = in_batches(input, 5, 2).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [5, 5]);
+    }
+
+    /// Keys and phrases count their batches separately, and a lone batch of
+    /// either says only what it holds.
+    #[test]
+    fn a_heading_is_numbered_only_among_several() {
+        let ui = Ui::new();
+        let keys = [line('k'), line('k')];
+        assert_eq!(heading(&keys, 1, 1, &ui), "2 keys");
+        assert!(heading(&keys, 2, 3, &ui).starts_with("2 of 3 "));
+        assert_eq!(heading(&[line('p')], 1, 1, &ui), "1 phrase");
     }
 
     /// A file with no keys starts on the phrases rather than an empty batch.
     #[test]
     fn phrases_alone_need_no_key_batch() {
         let input: Vec<Input> = (0..5).map(|_| line('p')).collect();
-        let shapes: Vec<String> = in_batches(input, 2).iter().map(|b| kinds(b)).collect();
+        let shapes: Vec<String> = in_batches(input, 2, 2).iter().map(|b| kinds(b)).collect();
         assert_eq!(shapes, ["pp", "pp", "p"]);
     }
 
-    /// Every input reaches exactly one batch, and no phrase batch carries more
-    /// than it was allowed or a key that should have gone first.
+    /// Every input reaches exactly one batch, and no batch carries more than it
+    /// was allowed or mixes the two kinds.
     #[test]
     fn batching_loses_nothing() {
         let input: Vec<Input> = (0..25)
@@ -3107,15 +3235,19 @@ mod tests {
             .collect();
         let (keys, phrases) = (9, 16);
 
-        let batches = in_batches(input, 4);
+        let batches = in_batches(input, 6, 4);
         let rejoined: String = batches.iter().map(|b| kinds(b)).collect();
         assert_eq!(rejoined.matches('k').count(), keys);
         assert_eq!(rejoined.matches('p').count(), phrases);
 
-        assert_eq!(kinds(&batches[0]), "k".repeat(keys));
-        for batch in &batches[1..] {
-            assert_eq!(kinds(batch), "p".repeat(batch.len()));
-            assert!(batch.len() <= 4);
+        for batch in &batches {
+            let (kind, most) = if holds_phrases(batch) {
+                ("p", 4)
+            } else {
+                ("k", 6)
+            };
+            assert_eq!(kinds(batch), kind.repeat(batch.len()));
+            assert!(batch.len() <= most);
         }
     }
 

@@ -1,9 +1,9 @@
-//! Parsing the secrets an input file can hold — hex private keys and BIP39
-//! mnemonic phrases — and deriving the addresses they control.
+//! Parsing the secrets an input file can hold — hex or WIF private keys and
+//! BIP39 mnemonic phrases — and deriving the addresses they control.
 
 use bitcoin::key::{CompressedPublicKey, PublicKey, Secp256k1};
 use bitcoin::secp256k1::{self, All, SecretKey};
-use bitcoin::{Address, Network};
+use bitcoin::{Address, Network, PrivateKey};
 
 /// The address encodings a single key can control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl Derived {
 
 /// Where an entry's keys came from.
 pub enum Source {
-    /// A bare hex private key.
+    /// A bare private key, written as hex or WIF.
     Hex,
     /// A BIP39 phrase of this many words.
     Mnemonic { words: usize },
@@ -61,7 +61,8 @@ pub enum Source {
 
 /// One input line plus every address derived from it.
 pub struct KeyEntry {
-    /// The secret exactly as it appeared in the input file.
+    /// The secret as it appeared in the input file, except that a WIF key is
+    /// converted to hex.
     pub raw: String,
     /// How the entry is named in output. For a key this is its normalized hex;
     /// for a mnemonic, the normalized phrase.
@@ -93,9 +94,14 @@ pub fn clean(line: &str) -> &str {
     line.trim().trim_start_matches('\u{feff}').trim()
 }
 
-/// Strip decoration and lowercase, so `0xAB..` and `ab..` dedupe to one key.
+/// Reduce a hex or WIF key to lowercase hex, so every spelling of one key
+/// dedupes to the same text.
 pub fn normalize(line: &str) -> Option<String> {
     let trimmed = clean(line);
+    normalize_hex(trimmed).or_else(|| wif_to_hex(trimmed))
+}
+
+fn normalize_hex(trimmed: &str) -> Option<String> {
     let hex = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
@@ -104,6 +110,18 @@ pub fn normalize(line: &str) -> Option<String> {
         return None;
     }
     Some(hex.to_ascii_lowercase())
+}
+
+/// The secret inside a WIF key. Its network and compression flags are dropped:
+/// every encoding of the key is scanned whatever they say.
+fn wif_to_hex(trimmed: &str) -> Option<String> {
+    // 51 characters uncompressed, 52 compressed. Checked first because this
+    // also runs on every phrase in the ledger.
+    if !matches!(trimmed.len(), 51 | 52) {
+        return None;
+    }
+    let key = PrivateKey::from_wif(trimmed).ok()?;
+    Some(hex_of(&key.inner.secret_bytes()))
 }
 
 pub fn hex_of(bytes: &[u8]) -> String {
@@ -199,8 +217,12 @@ pub fn derive(secp: &Secp256k1<All>, raw: &str, normalized: &str) -> Result<KeyE
         })
         .collect();
 
+    let raw = clean(raw);
     Ok(KeyEntry {
-        raw: raw.trim().to_string(),
+        raw: match normalize_hex(raw) {
+            Some(_) => raw.to_string(),
+            None => normalized.to_string(),
+        },
         display: normalized.to_string(),
         source: Source::Hex,
         addresses,
@@ -212,6 +234,10 @@ mod tests {
     use super::normalize;
 
     const KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+    /// `KEY` as WIF.
+    const WIF: &str = "KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn";
+    const WIF_UNCOMPRESSED: &str = "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf";
+    const WIF_TESTNET: &str = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA";
 
     #[test]
     fn accepts_the_decorations_real_files_carry() {
@@ -231,6 +257,24 @@ mod tests {
     }
 
     #[test]
+    fn a_wif_key_reduces_to_its_hex() {
+        for wif in [WIF, WIF_UNCOMPRESSED, WIF_TESTNET, &format!("  {WIF}\r")] {
+            assert_eq!(normalize(wif).as_deref(), Some(KEY), "input: {wif:?}");
+        }
+    }
+
+    #[test]
+    fn a_wif_key_is_recorded_as_hex_and_a_hex_key_as_typed() {
+        let secp = bitcoin::key::Secp256k1::new();
+        let prefixed = format!("0x{KEY}");
+        for (raw, recorded) in [(WIF, KEY), (prefixed.as_str(), prefixed.as_str())] {
+            let entry = super::derive(&secp, raw, KEY).expect("key 1 is valid");
+            assert_eq!(entry.raw, recorded);
+            assert_eq!(entry.display, KEY);
+        }
+    }
+
+    #[test]
     fn rejects_what_is_not_a_key() {
         for input in [
             "",
@@ -238,6 +282,10 @@ mod tests {
             &KEY[..63],
             &format!("{KEY}0"),
             &format!("0x0x{KEY}"),
+            // A WIF key with its last character mistyped, cut short, and recased.
+            &WIF.replace("oWn", "oWm"),
+            &WIF[..51],
+            &WIF.to_ascii_lowercase(),
         ] {
             assert_eq!(normalize(input), None, "input: {input:?}");
         }
